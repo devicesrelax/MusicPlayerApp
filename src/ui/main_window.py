@@ -8,8 +8,17 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QStandardPaths, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QSize, QStandardPaths, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QCloseEvent,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -40,6 +49,19 @@ from src.models import (
     format_duration,
 )
 from src.playlist_io import export_m3u, import_m3u, load_session, save_session, scan_paths
+from src.ui.icons import (
+    create_app_icon,
+    create_default_cover_pixmap,
+    icon_add_playlist,
+    icon_folder,
+    icon_music_file,
+    icon_next,
+    icon_pause,
+    icon_play,
+    icon_previous,
+    icon_stop,
+    icon_volume,
+)
 from src.ui.playlist_table import PlaylistTableWidget
 
 LIGHT_STYLESHEET = """
@@ -54,6 +76,9 @@ QToolBar {
     border-bottom: 1px solid #d0d0d0;
     spacing: 4px;
     padding: 4px;
+}
+QToolBar QLabel, QToolBar QSlider {
+    background: transparent;
 }
 QTableWidget {
     background-color: #ffffff;
@@ -71,6 +96,9 @@ QHeaderView::section {
     border-right: 1px solid #d0d0d0;
     border-bottom: 1px solid #c4c4c4;
 }
+QHeaderView::section:hover {
+    background-color: #dce4f0;
+}
 QTabBar::tab {
     background: #e1e1e1;
     border: 1px solid #c8c8c8;
@@ -86,15 +114,29 @@ QLineEdit, QComboBox {
     background: #ffffff;
     border: 1px solid #bfbfbf;
     padding: 3px 6px;
+    border-radius: 4px;
 }
 QPushButton {
     background: #e6e6e6;
     border: 1px solid #bdbdbd;
     padding: 4px 10px;
-    border-radius: 2px;
+    border-radius: 4px;
 }
 QPushButton:hover {
     background: #dcdcdc;
+}
+QPushButton#iconBtn {
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 2px;
+    border-radius: 7px;
+}
+QPushButton#iconBtn:hover {
+    background: rgba(59, 130, 246, 0.14);
+    border: 1px solid rgba(59, 130, 246, 0.30);
+}
+QPushButton#iconBtn:pressed {
+    background: rgba(59, 130, 246, 0.24);
 }
 QStatusBar {
     background: #eaeaea;
@@ -122,6 +164,9 @@ QToolBar {
     spacing: 4px;
     padding: 4px;
 }
+QToolBar QLabel, QToolBar QSlider {
+    background: transparent;
+}
 QTableWidget {
     background-color: #191b20;
     alternate-background-color: #20232a;
@@ -137,6 +182,9 @@ QHeaderView::section {
     border: none;
     border-right: 1px solid #383d47;
     border-bottom: 1px solid #383d47;
+}
+QHeaderView::section:hover {
+    background-color: #343b48;
 }
 QTabBar::tab {
     background: #282c34;
@@ -156,16 +204,30 @@ QLineEdit, QComboBox {
     color: #e2e5ea;
     border: 1px solid #3d4350;
     padding: 3px 6px;
+    border-radius: 4px;
 }
 QPushButton {
     background: #2f343f;
     color: #e2e5ea;
     border: 1px solid #454c5a;
     padding: 4px 10px;
-    border-radius: 2px;
+    border-radius: 4px;
 }
 QPushButton:hover {
     background: #3a404e;
+}
+QPushButton#iconBtn {
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 2px;
+    border-radius: 7px;
+}
+QPushButton#iconBtn:hover {
+    background: rgba(96, 165, 250, 0.16);
+    border: 1px solid rgba(96, 165, 250, 0.34);
+}
+QPushButton#iconBtn:pressed {
+    background: rgba(96, 165, 250, 0.28);
 }
 QStatusBar {
     background: #252930;
@@ -200,13 +262,28 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("FoobarLite")
+        self.setWindowIcon(create_app_icon())
         self.resize(1020, 640)
         self.setMinimumSize(760, 460)
+
+        # Pre-render 3D icons
+        self._icon_play = icon_play()
+        self._icon_pause = icon_pause()
+        self._icon_stop = icon_stop()
+        self._icon_prev = icon_previous()
+        self._icon_next = icon_next()
+        self._icon_vol_on = icon_volume(muted=False)
+        self._icon_vol_mute = icon_volume(muted=True)
+        self._icon_add_pl = icon_add_playlist()
+        self._icon_folder = icon_folder()
+        self._icon_music = icon_music_file()
+        self._default_cover = create_default_cover_pixmap(200)
 
         self._playlists: list[PlaylistData] = [PlaylistData(name="Default")]
         self._active_tab_index = 0
         self._playing_playlist_index = 0
         self._playback_order = PlaybackOrder.DEFAULT
+        self._shuffle_history: list[int] = []
         self._dark_theme = False
         self._seeking_with_slider = False
         self._workers: list[TrackImportWorker] = []
@@ -252,24 +329,36 @@ class MainWindow(QMainWindow):
         toolbar.setMovable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
 
-        self._btn_prev = QPushButton("⏮")
+        self._btn_prev = QPushButton()
+        self._btn_prev.setObjectName("iconBtn")
+        self._btn_prev.setIcon(self._icon_prev)
+        self._btn_prev.setIconSize(QSize(28, 28))
+        self._btn_prev.setFixedSize(36, 36)
         self._btn_prev.setToolTip("Previous Track (Ctrl+Left)")
-        self._btn_prev.setFixedWidth(34)
         self._btn_prev.clicked.connect(self.play_previous)
 
-        self._btn_play_pause = QPushButton("▶")
+        self._btn_play_pause = QPushButton()
+        self._btn_play_pause.setObjectName("iconBtn")
+        self._btn_play_pause.setIcon(self._icon_play)
+        self._btn_play_pause.setIconSize(QSize(32, 32))
+        self._btn_play_pause.setFixedSize(40, 38)
         self._btn_play_pause.setToolTip("Play / Pause (Space)")
-        self._btn_play_pause.setFixedWidth(38)
         self._btn_play_pause.clicked.connect(self.toggle_play_pause)
 
-        self._btn_stop = QPushButton("■")
+        self._btn_stop = QPushButton()
+        self._btn_stop.setObjectName("iconBtn")
+        self._btn_stop.setIcon(self._icon_stop)
+        self._btn_stop.setIconSize(QSize(28, 28))
+        self._btn_stop.setFixedSize(36, 36)
         self._btn_stop.setToolTip("Stop")
-        self._btn_stop.setFixedWidth(34)
         self._btn_stop.clicked.connect(self.stop_playback)
 
-        self._btn_next = QPushButton("⏭")
+        self._btn_next = QPushButton()
+        self._btn_next.setObjectName("iconBtn")
+        self._btn_next.setIcon(self._icon_next)
+        self._btn_next.setIconSize(QSize(28, 28))
+        self._btn_next.setFixedSize(36, 36)
         self._btn_next.setToolTip("Next Track (Ctrl+Right)")
-        self._btn_next.setFixedWidth(34)
         self._btn_next.clicked.connect(self.play_next)
 
         toolbar.addWidget(self._btn_prev)
@@ -297,9 +386,12 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._lbl_total)
         toolbar.addSeparator()
 
-        self._btn_mute = QPushButton("🔊")
+        self._btn_mute = QPushButton()
+        self._btn_mute.setObjectName("iconBtn")
+        self._btn_mute.setIcon(self._icon_vol_on)
+        self._btn_mute.setIconSize(QSize(26, 26))
+        self._btn_mute.setFixedSize(34, 34)
         self._btn_mute.setToolTip("Mute / Unmute")
-        self._btn_mute.setFixedWidth(32)
         self._btn_mute.clicked.connect(self.toggle_mute)
 
         self._vol_slider = QSlider(Qt.Orientation.Horizontal)
@@ -318,7 +410,7 @@ class MainWindow(QMainWindow):
 
         self._order_combo = QComboBox()
         for order in PlaybackOrder:
-            self._order_combo.addItem(order.value, order)
+            self._order_combo.addItem(order.value, order.value)
         self._order_combo.currentIndexChanged.connect(self._on_order_combo_changed)
         toolbar.addWidget(self._order_combo)
 
@@ -341,10 +433,10 @@ class MainWindow(QMainWindow):
         side_layout.setContentsMargins(8, 8, 6, 8)
         side_layout.setSpacing(8)
 
-        self._cover_label = QLabel("No Cover Art")
+        self._cover_label = QLabel()
         self._cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._cover_label.setFixedSize(200, 200)
-        self._cover_label.setFrameShape(QFrame.Shape.Box)
+        self._cover_label.setPixmap(self._default_cover)
         side_layout.addWidget(self._cover_label, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         self._now_title = QLabel("Stopped")
@@ -390,8 +482,11 @@ class MainWindow(QMainWindow):
         self._tab_bar.tabCloseRequested.connect(self._close_playlist_tab)
         self._tab_bar.tabBarDoubleClicked.connect(self._rename_playlist_tab)
 
-        btn_new_tab = QPushButton("+")
-        btn_new_tab.setFixedSize(24, 24)
+        btn_new_tab = QPushButton()
+        btn_new_tab.setObjectName("iconBtn")
+        btn_new_tab.setIcon(self._icon_add_pl)
+        btn_new_tab.setIconSize(QSize(22, 22))
+        btn_new_tab.setFixedSize(28, 28)
         btn_new_tab.setToolTip("New Playlist (Ctrl+T)")
         btn_new_tab.clicked.connect(self.create_playlist_tab)
 
@@ -428,31 +523,31 @@ class MainWindow(QMainWindow):
 
         # File menu
         file_menu = menu_bar.addMenu("&File")
-        act_open = QAction("&Open Audio File(s)...", self)
+        act_open = QAction(self._icon_music, "&Open Audio File(s)...", self)
         act_open.setShortcut(QKeySequence("Ctrl+O"))
         act_open.triggered.connect(self._action_open_files)
         file_menu.addAction(act_open)
 
-        act_add_files = QAction("Add &Files to Playlist...", self)
+        act_add_files = QAction(self._icon_add_pl, "Add &Files to Playlist...", self)
         act_add_files.triggered.connect(self._action_add_files)
         file_menu.addAction(act_add_files)
 
-        act_add_folder = QAction("Add Fol&der to Playlist...", self)
+        act_add_folder = QAction(self._icon_folder, "Add Fol&der to Playlist...", self)
         act_add_folder.setShortcut(QKeySequence("Ctrl+D"))
         act_add_folder.triggered.connect(self._action_add_folder)
         file_menu.addAction(act_add_folder)
 
         file_menu.addSeparator()
-        act_new_pl = QAction("&New Playlist", self)
+        act_new_pl = QAction(self._icon_add_pl, "&New Playlist", self)
         act_new_pl.setShortcut(QKeySequence("Ctrl+T"))
         act_new_pl.triggered.connect(self.create_playlist_tab)
         file_menu.addAction(act_new_pl)
 
-        act_load_m3u = QAction("&Load Playlist (M3U/M3U8)...", self)
+        act_load_m3u = QAction(self._icon_folder, "&Load Playlist (M3U/M3U8)...", self)
         act_load_m3u.triggered.connect(self._action_load_m3u)
         file_menu.addAction(act_load_m3u)
 
-        act_save_m3u = QAction("&Save Playlist (M3U/M3U8)...", self)
+        act_save_m3u = QAction(self._icon_music, "&Save Playlist (M3U/M3U8)...", self)
         act_save_m3u.triggered.connect(self._action_save_m3u)
         file_menu.addAction(act_save_m3u)
 
@@ -464,19 +559,19 @@ class MainWindow(QMainWindow):
 
         # Playback menu
         pb_menu = menu_bar.addMenu("&Playback")
-        act_pp = QAction("Play / &Pause", self)
+        act_pp = QAction(self._icon_play, "Play / &Pause", self)
         act_pp.triggered.connect(self.toggle_play_pause)
         pb_menu.addAction(act_pp)
 
-        act_stop = QAction("&Stop", self)
+        act_stop = QAction(self._icon_stop, "&Stop", self)
         act_stop.triggered.connect(self.stop_playback)
         pb_menu.addAction(act_stop)
 
-        act_prev = QAction("P&revious", self)
+        act_prev = QAction(self._icon_prev, "P&revious", self)
         act_prev.triggered.connect(self.play_previous)
         pb_menu.addAction(act_prev)
 
-        act_next = QAction("&Next", self)
+        act_next = QAction(self._icon_next, "&Next", self)
         act_next.triggered.connect(self.play_next)
         pb_menu.addAction(act_next)
 
@@ -549,13 +644,20 @@ class MainWindow(QMainWindow):
         self._vol_slider.setValue(int(round(vol * 100)))
         self._engine.volume = vol
         self._engine.muted = muted
-        self._btn_mute.setText("🔇" if muted else "🔊")
+        self._btn_mute.setIcon(self._icon_vol_mute if muted else self._icon_vol_on)
 
         order = data.get("playback_order", PlaybackOrder.DEFAULT)
         self.set_playback_order(order)
 
         self._dark_theme = bool(data.get("dark_theme", False))
         self._act_dark_theme.setChecked(self._dark_theme)
+
+        col_widths = data.get("column_widths") or []
+        if col_widths:
+            self._table.set_column_widths(col_widths)
+        col_order = data.get("column_order") or []
+        if col_order:
+            self._table.set_column_order(col_order)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         save_session(
@@ -566,6 +668,8 @@ class MainWindow(QMainWindow):
             self._engine.muted,
             self._playback_order,
             self._dark_theme,
+            column_widths=self._table.get_column_widths(),
+            column_order=self._table.get_column_order(),
         )
         self._engine.close()
         for worker in self._workers:
@@ -797,6 +901,10 @@ class MainWindow(QMainWindow):
         self._engine.play_file(track.path, start_pos=0.0, duration_hint=track.duration)
         self._update_now_playing_panel(track)
         self._refresh_playing_markers()
+        if playlist_index == self._active_tab_index:
+            item = self._table.item(track_index, 0)
+            if item is not None:
+                self._table.scrollToItem(item)
         self._update_transport_labels()
 
     def toggle_play_pause(self) -> None:
@@ -806,7 +914,14 @@ class MainWindow(QMainWindow):
             if not pl.tracks:
                 return
             sel = self._table.first_selected_index()
-            idx = sel if sel is not None else (pl.current_index if 0 <= pl.current_index < len(pl.tracks) else 0)
+            if sel is not None:
+                idx = sel
+            elif 0 <= pl.current_index < len(pl.tracks):
+                idx = pl.current_index
+            elif self._playback_order == PlaybackOrder.SHUFFLE:
+                idx = random.randrange(len(pl.tracks))
+            else:
+                idx = 0
             self._play_track(self._active_tab_index, idx)
         else:
             self._engine.toggle_pause()
@@ -822,22 +937,34 @@ class MainWindow(QMainWindow):
         self._now_artist.setText("")
         self._now_album.setText("")
         self._props_label.setText("No track loaded.")
-        self._cover_label.setPixmap(QPixmap())
-        self._cover_label.setText("No Cover Art")
+        self._cover_label.setPixmap(self._default_cover)
+        self._cover_label.setText("")
         self._refresh_playing_markers()
         self._update_transport_labels()
+
+    def _pick_shuffle_index(self, pl: PlaylistData) -> int:
+        if len(pl.tracks) <= 1:
+            return 0
+        choices = [i for i in range(len(pl.tracks)) if i != pl.current_index]
+        return random.choice(choices)
 
     def play_next(self) -> None:
         pl = self._playing_playlist()
         if not pl.tracks:
             return
-        if self._playback_order == PlaybackOrder.SHUFFLE and len(pl.tracks) > 1:
-            choices = [i for i in range(len(pl.tracks)) if i != pl.current_index]
-            nxt = random.choice(choices)
+        if self._playback_order == PlaybackOrder.SHUFFLE:
+            if 0 <= pl.current_index < len(pl.tracks):
+                self._shuffle_history.append(pl.current_index)
+                if len(self._shuffle_history) > 100:
+                    self._shuffle_history = self._shuffle_history[-100:]
+            nxt = self._pick_shuffle_index(pl)
         else:
-            nxt = pl.current_index + 1
+            nxt = pl.current_index + 1 if pl.current_index >= 0 else 0
             if nxt >= len(pl.tracks):
-                if self._playback_order == PlaybackOrder.REPEAT_PLAYLIST:
+                if self._playback_order in (
+                    PlaybackOrder.REPEAT_PLAYLIST,
+                    PlaybackOrder.REPEAT_TRACK,
+                ):
                     nxt = 0
                 else:
                     self.stop_playback()
@@ -851,13 +978,24 @@ class MainWindow(QMainWindow):
         if self._engine.position > 3.0 and self._engine.state != PlaybackState.STOPPED:
             self._engine.seek(0.0)
             return
-        if self._playback_order == PlaybackOrder.SHUFFLE and len(pl.tracks) > 1:
-            choices = [i for i in range(len(pl.tracks)) if i != pl.current_index]
-            prev = random.choice(choices)
+        if self._playback_order == PlaybackOrder.SHUFFLE:
+            prev: Optional[int] = None
+            while self._shuffle_history:
+                candidate = self._shuffle_history.pop()
+                if 0 <= candidate < len(pl.tracks) and candidate != pl.current_index:
+                    prev = candidate
+                    break
+            if prev is None:
+                prev = self._pick_shuffle_index(pl)
         else:
             prev = pl.current_index - 1
             if prev < 0:
-                prev = len(pl.tracks) - 1 if self._playback_order == PlaybackOrder.REPEAT_PLAYLIST else 0
+                prev = (
+                    len(pl.tracks) - 1
+                    if self._playback_order
+                    in (PlaybackOrder.REPEAT_PLAYLIST, PlaybackOrder.REPEAT_TRACK)
+                    else 0
+                )
         self._play_track(self._playing_playlist_index, prev)
 
     def _on_track_finished(self) -> None:
@@ -875,20 +1013,28 @@ class MainWindow(QMainWindow):
         self._refresh_playing_markers()
         self._update_transport_labels()
 
-    def set_playback_order(self, order: PlaybackOrder) -> None:
-        self._playback_order = order
-        if order in self._order_actions:
-            self._order_actions[order].setChecked(True)
-        idx = self._order_combo.findData(order)
+    def set_playback_order(self, order: PlaybackOrder | str) -> None:
+        try:
+            resolved = order if isinstance(order, PlaybackOrder) else PlaybackOrder(str(order))
+        except ValueError:
+            return
+        self._playback_order = resolved
+        if resolved in self._order_actions:
+            self._order_actions[resolved].setChecked(True)
+        idx = self._order_combo.findText(resolved.value)
         if idx >= 0 and self._order_combo.currentIndex() != idx:
             self._order_combo.blockSignals(True)
             self._order_combo.setCurrentIndex(idx)
             self._order_combo.blockSignals(False)
+        if hasattr(self, "_status_left") and self._engine.state == PlaybackState.STOPPED:
+            self._status_left.setText(f"Order: {resolved.value}")
 
     def _on_order_combo_changed(self, index: int) -> None:
-        order = self._order_combo.itemData(index)
-        if isinstance(order, PlaybackOrder):
-            self.set_playback_order(order)
+        if index < 0:
+            return
+        raw = self._order_combo.itemData(index) or self._order_combo.itemText(index)
+        if raw:
+            self.set_playback_order(str(raw))
 
     # --- Seek & Volume ---
 
@@ -902,10 +1048,14 @@ class MainWindow(QMainWindow):
 
     def _on_seek_released(self) -> None:
         dur = self._engine.duration
-        if dur > 0:
-            target = (self._seek_slider.value() / 1000.0) * dur
-            self._engine.seek(target)
+        val = self._seek_slider.value()
         self._seeking_with_slider = False
+        if dur > 0:
+            if val >= 999 and self._engine.state == PlaybackState.PLAYING:
+                self._on_track_finished()
+                return
+            target = (val / 1000.0) * dur
+            self._engine.seek(target)
 
     def _seek_relative(self, delta: float) -> None:
         if self._filter_edit.hasFocus() or self._engine.state == PlaybackState.STOPPED:
@@ -921,7 +1071,7 @@ class MainWindow(QMainWindow):
 
     def toggle_mute(self) -> None:
         self._engine.muted = not self._engine.muted
-        self._btn_mute.setText("🔇" if self._engine.muted else "🔊")
+        self._btn_mute.setIcon(self._icon_vol_mute if self._engine.muted else self._icon_vol_on)
 
     # --- UI Updates ---
 
@@ -950,20 +1100,39 @@ class MainWindow(QMainWindow):
     def _update_transport_labels(self) -> None:
         state = self._engine.state
         if state == PlaybackState.PLAYING:
-            self._btn_play_pause.setText("❚❚")
+            self._btn_play_pause.setIcon(self._icon_pause)
             track = self._playing_playlist().current_track()
             if track:
                 self.setWindowTitle(f"{track.artist + ' - ' if track.artist else ''}{track.display_title} — FoobarLite")
                 self._status_left.setText(f"Playing: {track.tech_summary}")
         elif state == PlaybackState.PAUSED:
-            self._btn_play_pause.setText("▶")
+            self._btn_play_pause.setIcon(self._icon_play)
             track = self._playing_playlist().current_track()
             if track:
                 self._status_left.setText(f"Paused: {track.display_title}")
         else:
-            self._btn_play_pause.setText("▶")
+            self._btn_play_pause.setIcon(self._icon_play)
             self.setWindowTitle("FoobarLite")
             self._status_left.setText("Stopped")
+
+    @staticmethod
+    def _rounded_pixmap(src: QPixmap, size: int, radius: int = 12) -> QPixmap:
+        scaled = src.scaled(
+            size,
+            size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        out = QPixmap(scaled.size())
+        out.fill(Qt.GlobalColor.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        clip = QPainterPath()
+        clip.addRoundedRect(0, 0, scaled.width(), scaled.height(), radius, radius)
+        p.setClipPath(clip)
+        p.drawPixmap(0, 0, scaled)
+        p.end()
+        return out
 
     def _update_now_playing_panel(self, track: TrackInfo) -> None:
         self._now_title.setText(track.display_title)
@@ -986,16 +1155,11 @@ class MainWindow(QMainWindow):
         if cover_bytes:
             pixmap = QPixmap()
             if pixmap.loadFromData(cover_bytes):
-                scaled = pixmap.scaled(
-                    self._cover_label.size(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                self._cover_label.setPixmap(scaled)
+                self._cover_label.setPixmap(self._rounded_pixmap(pixmap, 200))
                 self._cover_label.setText("")
                 return
-        self._cover_label.setPixmap(QPixmap())
-        self._cover_label.setText("No Cover Art")
+        self._cover_label.setPixmap(self._default_cover)
+        self._cover_label.setText("")
 
     def _update_status_summary(self) -> None:
         pl = self._active_playlist()

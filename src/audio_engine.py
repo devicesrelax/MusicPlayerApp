@@ -289,7 +289,11 @@ class AudioEngine:
                 for packet in container.demux(stream):
                     if self._stop_decoder.is_set():
                         return
-                    for frame in packet.decode():
+                    try:
+                        frames = packet.decode()
+                    except (av.EOFError, av.error.InvalidDataError):
+                        continue
+                    for frame in frames:
                         if self._stop_decoder.is_set():
                             return
                         if start_pos > 0.05 and frame.pts is not None and stream.time_base is not None:

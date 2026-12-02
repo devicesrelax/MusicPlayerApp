@@ -82,6 +82,8 @@ def save_session(
     muted: bool,
     playback_order: PlaybackOrder,
     dark_theme: bool,
+    column_widths: list[int] | None = None,
+    column_order: list[int] | None = None,
 ) -> None:
     """Persist playlists and player settings to JSON."""
     payload = {
@@ -90,6 +92,8 @@ def save_session(
         "muted": muted,
         "playback_order": playback_order.value,
         "dark_theme": dark_theme,
+        "column_widths": column_widths or [],
+        "column_order": column_order or [],
         "playlists": [
             {
                 "name": pl.name,
@@ -130,6 +134,12 @@ def load_session(session_file: str | Path) -> dict:
                 data.get("playback_order", PlaybackOrder.DEFAULT.value)
             ),
             "dark_theme": bool(data.get("dark_theme", False)),
+            "column_widths": [
+                int(w) for w in (data.get("column_widths") or []) if isinstance(w, (int, float))
+            ],
+            "column_order": [
+                int(c) for c in (data.get("column_order") or []) if isinstance(c, (int, float))
+            ],
         }
     except Exception:
         return {}

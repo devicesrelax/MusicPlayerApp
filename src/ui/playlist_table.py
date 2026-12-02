@@ -1,12 +1,12 @@
-"""Playlist table widget with Explorer drag-and-drop and foobar2000-like columns."""
+"""Playlist table widget with Explorer drag-and-drop, 3D status icons, and movable/resizable columns."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QAction, QDragEnterEvent, QDragMoveEvent, QDropEvent, QFont
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QAction, QDragEnterEvent, QDragMoveEvent, QDropEvent, QFont, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -16,12 +16,14 @@ from PySide6.QtWidgets import (
 )
 
 from src.models import TrackInfo
+from src.ui.icons import icon_folder, icon_pause, icon_play, icon_stop
 
 COLUMNS = ("", "#", "Artist", "Title", "Album", "Codec", "Bitrate", "Duration")
+DEFAULT_COLUMN_WIDTHS = (32, 40, 145, 215, 145, 62, 72, 62)
 
 
 class PlaylistTableWidget(QTableWidget):
-    """Multi-column playlist view supporting file/folder drop and context actions."""
+    """Multi-column playlist view supporting file/folder drop, column reordering, and resizing."""
 
     paths_dropped = Signal(list)
     play_requested = Signal(int)
@@ -38,32 +40,75 @@ class PlaylistTableWidget(QTableWidget):
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setAlternatingRowColors(True)
         self.setShowGrid(False)
+        self.setWordWrap(False)
+        self.setIconSize(QSize(16, 16))
         self.verticalHeader().setVisible(False)
-        self.verticalHeader().setDefaultSectionSize(22)
+        self.verticalHeader().setDefaultSectionSize(24)
         self.setAcceptDrops(True)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
+        self._icon_play = icon_play()
+        self._icon_pause = icon_pause()
+        self._icon_stop = icon_stop()
+        self._icon_folder = icon_folder()
+        self._icon_empty = QIcon()
+
         header = self.horizontalHeader()
         header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        header.setMinimumSectionSize(24)
+        header.setSectionsMovable(True)
+        header.setHighlightSections(False)
+        header.setToolTip("Drag column headers to reorder • Drag column borders to resize")
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._on_header_context_menu)
 
-        self.setColumnWidth(0, 26)
-        self.setColumnWidth(1, 42)
-        self.setColumnWidth(2, 170)
-        self.setColumnWidth(4, 170)
-        self.setColumnWidth(5, 68)
-        self.setColumnWidth(6, 76)
-        self.setColumnWidth(7, 64)
+        for col, width in enumerate(DEFAULT_COLUMN_WIDTHS):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.setColumnWidth(col, width)
 
         self.cellDoubleClicked.connect(self._on_double_click)
         self.customContextMenuRequested.connect(self._on_context_menu)
+
+    def get_column_widths(self) -> list[int]:
+        """Return current pixel widths of all logical columns."""
+        return [self.columnWidth(col) for col in range(self.columnCount())]
+
+    def set_column_widths(self, widths: list[int]) -> None:
+        """Apply persisted column widths safely."""
+        if not widths:
+            return
+        for col, width in enumerate(widths[: self.columnCount()]):
+            if isinstance(width, int) and width >= 24:
+                self.setColumnWidth(col, width)
+
+    def get_column_order(self) -> list[int]:
+        """Return logical column indices in their current left-to-right visual order."""
+        header = self.horizontalHeader()
+        return [header.logicalIndex(vis) for vis in range(self.columnCount())]
+
+    def set_column_order(self, logical_order: list[int]) -> None:
+        """Restore left-to-right visual column order from logical indices."""
+        col_count = self.columnCount()
+        if len(logical_order) != col_count or sorted(logical_order) != list(range(col_count)):
+            return
+        header = self.horizontalHeader()
+        for target_vis, logical_col in enumerate(logical_order):
+            current_vis = header.visualIndex(logical_col)
+            if current_vis != target_vis:
+                header.moveSection(current_vis, target_vis)
+
+    def reset_columns(self) -> None:
+        """Reset column order and widths back to defaults."""
+        self.set_column_order(list(range(self.columnCount())))
+        self.set_column_widths(list(DEFAULT_COLUMN_WIDTHS))
+
+    def _on_header_context_menu(self, pos) -> None:
+        header = self.horizontalHeader()
+        menu = QMenu(self)
+        act_reset = QAction("Reset Column Order && Widths", self)
+        act_reset.triggered.connect(self.reset_columns)
+        menu.addAction(act_reset)
+        menu.exec(header.mapToGlobal(pos))
 
     def populate(
         self,
@@ -81,12 +126,16 @@ class PlaylistTableWidget(QTableWidget):
 
             for row, track in enumerate(tracks):
                 is_current = row == playing_index
-                marker = "❚❚" if (is_current and is_paused) else ("▶" if is_current else "")
+                row_icon = (
+                    self._icon_pause
+                    if (is_current and is_paused)
+                    else (self._icon_play if is_current else self._icon_empty)
+                )
                 track_no = track.track_number or str(row + 1)
                 bitrate_txt = f"{track.bitrate} kbps" if track.bitrate > 0 else "-"
 
                 values = (
-                    marker,
+                    "",
                     track_no,
                     track.artist or "Unknown Artist",
                     track.display_title,
@@ -100,6 +149,7 @@ class PlaylistTableWidget(QTableWidget):
                     item = QTableWidgetItem(text)
                     if col == 0:
                         item.setData(Qt.ItemDataRole.UserRole, row)
+                        item.setIcon(row_icon)
                         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     elif col in (1, 6, 7):
                         item.setTextAlignment(
@@ -120,7 +170,7 @@ class PlaylistTableWidget(QTableWidget):
             self.setUpdatesEnabled(True)
 
     def update_playing_marker(self, playing_index: int, is_paused: bool) -> None:
-        """Update only the playing indicator & bold styling without rebuilding all rows."""
+        """Update only the 3D playing icon & bold styling without rebuilding all rows."""
         normal_font = QFont(self.font())
         normal_font.setBold(False)
         bold_font = QFont(self.font())
@@ -128,10 +178,15 @@ class PlaylistTableWidget(QTableWidget):
 
         for row in range(self.rowCount()):
             is_current = row == playing_index
-            marker = "❚❚" if (is_current and is_paused) else ("▶" if is_current else "")
+            row_icon = (
+                self._icon_pause
+                if (is_current and is_paused)
+                else (self._icon_play if is_current else self._icon_empty)
+            )
             item0 = self.item(row, 0)
             if item0 is not None:
-                item0.setText(marker)
+                item0.setIcon(row_icon)
+                item0.setText("")
             target_font = bold_font if is_current else normal_font
             for col in range(self.columnCount()):
                 cell = self.item(row, col)
@@ -159,7 +214,7 @@ class PlaylistTableWidget(QTableWidget):
         menu = QMenu(self)
 
         if selected:
-            act_play = QAction("Play", self)
+            act_play = QAction(self._icon_play, "Play", self)
             act_play.triggered.connect(lambda: self.play_requested.emit(selected[0]))
             menu.addAction(act_play)
 
@@ -175,12 +230,12 @@ class PlaylistTableWidget(QTableWidget):
                 act_down.triggered.connect(lambda: self.move_requested.emit(idx, 1))
                 menu.addAction(act_down)
 
-                act_folder = QAction("Open Containing Folder", self)
+                act_folder = QAction(self._icon_folder, "Open Containing Folder", self)
                 act_folder.triggered.connect(lambda: self.open_folder_requested.emit(idx))
                 menu.addAction(act_folder)
 
             menu.addSeparator()
-            act_remove = QAction(f"Remove ({len(selected)})", self)
+            act_remove = QAction(self._icon_stop, f"Remove ({len(selected)})", self)
             act_remove.triggered.connect(lambda: self.remove_requested.emit(selected))
             menu.addAction(act_remove)
 

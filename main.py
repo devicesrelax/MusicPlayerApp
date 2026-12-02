@@ -7,13 +7,30 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
+from src.ui.icons import create_app_icon
 from src.ui.main_window import MainWindow
 
 
+def _set_windows_app_id() -> None:
+    """Register explicit AppUserModelID so Windows Taskbar displays FoobarLite's 3D icon."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "FoobarLite.MusicPlayer.App.1"
+            )
+        except Exception:
+            pass
+
+
 def main() -> int:
+    _set_windows_app_id()
+
     app = QApplication(sys.argv)
     app.setApplicationName("FoobarLite")
     app.setOrganizationName("FoobarLite")
+    app.setWindowIcon(create_app_icon())
 
     window = MainWindow()
     window.show()
