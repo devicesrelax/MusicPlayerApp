@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.audio_engine import AudioEngine, PlaybackState
-from src.metadata import extract_cover_art, read_track_info
+from src.metadata import extract_cover_art_for_track
 from src.models import (
     SUPPORTED_EXTENSIONS,
     PlaybackOrder,
@@ -48,7 +48,14 @@ from src.models import (
     TrackInfo,
     format_duration,
 )
-from src.playlist_io import export_m3u, import_m3u, load_session, save_session, scan_paths
+from src.playlist_io import (
+    export_m3u,
+    import_m3u,
+    load_session,
+    read_tracks_for_path,
+    save_session,
+    scan_paths,
+)
 from src.ui.icons import (
     create_app_icon,
     create_default_cover_pixmap,
@@ -249,7 +256,9 @@ class TrackImportWorker(QThread):
 
     def run(self) -> None:
         files = scan_paths(self._paths)
-        tracks = [read_track_info(f) for f in files]
+        tracks: list[TrackInfo] = []
+        for f in files:
+            tracks.extend(read_tracks_for_path(f))
         self.finished_batch.emit(self._playlist_index, tracks, self._play_first)
 
 
@@ -898,7 +907,7 @@ class MainWindow(QMainWindow):
         pl.current_index = track_index
         track = pl.tracks[track_index]
 
-        self._engine.play_file(track.path, start_pos=0.0, duration_hint=track.duration)
+        self._engine.play_file(track.path, start_pos=0.0, duration_hint=track.duration, track=track)
         self._update_now_playing_panel(track)
         self._refresh_playing_markers()
         if playlist_index == self._active_tab_index:
@@ -1141,17 +1150,22 @@ class MainWindow(QMainWindow):
         self._lbl_total.setText(format_duration(track.duration))
 
         channels_str = "Stereo" if track.channels == 2 else ("Mono" if track.channels == 1 else f"{track.channels}ch")
+        file_display = (
+            f"{Path(track.path).name} -> {track.internal_path}"
+            if track.internal_path
+            else Path(track.path).name
+        )
         props = [
             f"Codec: {track.codec or 'Unknown'}",
             f"Bitrate: {track.bitrate} kbps" if track.bitrate else "Bitrate: -",
             f"Sample Rate: {track.sample_rate} Hz" if track.sample_rate else "Sample Rate: -",
             f"Bit Depth: {track.bit_depth}-bit" if track.bit_depth else "Bit Depth: -",
             f"Channels: {channels_str}" if track.channels else "Channels: -",
-            f"File: {Path(track.path).name}",
+            f"File: {file_display}",
         ]
         self._props_label.setText("\n".join(props))
 
-        cover_bytes = extract_cover_art(track.path)
+        cover_bytes = extract_cover_art_for_track(track)
         if cover_bytes:
             pixmap = QPixmap()
             if pixmap.loadFromData(cover_bytes):

@@ -22,6 +22,7 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
         ".wv",
         ".aiff",
         ".aif",
+        ".nrg",
     }
 )
 
@@ -50,10 +51,17 @@ class TrackInfo:
     sample_rate: int = 0  # Hz
     channels: int = 0
     bit_depth: int = 0
+    subsong_type: str = ""  # "", "nrg_audio", or "nrg_data"
+    internal_path: str = ""  # Path inside disc image for nrg_data
+    byte_offset: int = 0
+    byte_length: int = 0
+    file_lba: int = 0
+    sector_size: int = 2048
+    sector_data_offset: int = 0
 
     def __post_init__(self) -> None:
         if not self.title:
-            self.title = Path(self.path).stem
+            self.title = Path(self.internal_path or self.path).stem
 
     @property
     def display_title(self) -> str:

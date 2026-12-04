@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import av
 import mutagen
@@ -62,11 +62,14 @@ def _extract_bit_depth(stream: av.audio.stream.AudioStream) -> int:
     return 0
 
 
-def read_track_info(file_path: str | Path) -> TrackInfo:
-    """Read metadata tags and audio stream technical details from an audio file."""
-    path_str = str(Path(file_path).resolve())
-    p = Path(path_str)
-
+def _read_track_info_impl(
+    source: Any,
+    path_str: str,
+    display_name: str,
+    file_size: int = 0,
+) -> TrackInfo:
+    """Shared tag + stream inspection for file paths and seekable streams."""
+    p = Path(display_name)
     title = ""
     artist = ""
     album = ""
@@ -78,9 +81,11 @@ def read_track_info(file_path: str | Path) -> TrackInfo:
     channels = 0
     bit_depth = 0
 
-    # 1. Read tags via mutagen (supports ID3, Vorbis, APEv2, MP4, ASF, etc.)
+    # 1. Read tags via mutagen
     try:
-        easy = mutagen.File(path_str, easy=True)
+        if hasattr(source, "seek"):
+            source.seek(0)
+        easy = mutagen.File(source, easy=True)
         if easy is not None:
             title = _first_tag(easy, ("title",))
             artist = _first_tag(easy, ("artist", "albumartist", "performer"))
@@ -99,9 +104,11 @@ def read_track_info(file_path: str | Path) -> TrackInfo:
     except Exception:
         pass
 
-    # 2. Inspect stream via PyAV/FFmpeg for accurate codec/stream specs & fallback tags
+    # 2. Inspect stream via PyAV/FFmpeg
     try:
-        with av.open(path_str) as container:
+        if hasattr(source, "seek"):
+            source.seek(0)
+        with av.open(source) as container:
             if container.duration and duration <= 0:
                 duration = float(container.duration) / float(av.time_base)
             if not bitrate and container.bit_rate:
@@ -135,15 +142,11 @@ def read_track_info(file_path: str | Path) -> TrackInfo:
     except Exception:
         pass
 
-    # Clean track number format e.g. "3/12" -> "03" or keep concise
     if "/" in track_number:
         track_number = track_number.split("/", 1)[0].strip()
 
-    if not bitrate and duration > 0 and p.exists():
-        try:
-            bitrate = int((p.stat().st_size * 8) / (duration * 1000))
-        except Exception:
-            pass
+    if not bitrate and duration > 0 and file_size > 0:
+        bitrate = int((file_size * 8) / (duration * 1000))
 
     return TrackInfo(
         path=path_str,
@@ -160,20 +163,32 @@ def read_track_info(file_path: str | Path) -> TrackInfo:
     )
 
 
-def extract_cover_art(file_path: str | Path) -> Optional[bytes]:
-    """Extract embedded cover art bytes, falling back to folder cover images."""
-    p = Path(file_path)
+def read_track_info(file_path: str | Path) -> TrackInfo:
+    """Read metadata tags and audio stream technical details from an audio file."""
+    path_str = str(Path(file_path).resolve())
+    p = Path(path_str)
+    file_size = p.stat().st_size if p.is_file() else 0
+    return _read_track_info_impl(path_str, path_str=path_str, display_name=path_str, file_size=file_size)
+
+
+def read_track_info_from_stream(stream: Any, nrg_path: str, internal_path: str) -> TrackInfo:
+    """Read metadata tags and stream specs from an audio file inside an .nrg Data track."""
+    size = getattr(stream, "_byte_length", 0)
+    return _read_track_info_impl(stream, path_str=nrg_path, display_name=internal_path, file_size=size)
+
+
+def _extract_cover_from_source(source: Any) -> Optional[bytes]:
     try:
-        audio = mutagen.File(str(p))
+        if hasattr(source, "seek"):
+            source.seek(0)
+        audio = mutagen.File(source)
         if audio is not None:
-            # FLAC pictures
             pics = getattr(audio, "pictures", None)
             if pics:
                 return bytes(pics[0].data)
 
             tags = getattr(audio, "tags", None)
             if tags is not None:
-                # ID3 APIC (MP3, WAV, AIFF)
                 for key in list(tags.keys()):
                     if str(key).startswith("APIC"):
                         frame = tags[key]
@@ -181,17 +196,14 @@ def extract_cover_art(file_path: str | Path) -> Optional[bytes]:
                         if data:
                             return bytes(data)
 
-                # MP4/M4A covr
                 if "covr" in tags and tags["covr"]:
                     return bytes(tags["covr"][0])
 
-                # Ogg/Opus metadata_block_picture
                 if "metadata_block_picture" in tags and tags["metadata_block_picture"]:
                     raw = base64.b64decode(tags["metadata_block_picture"][0])
                     pic = Picture(raw)
                     return bytes(pic.data)
 
-                # APEv2 Cover Art (APE, WavPack)
                 for key in ("Cover Art (Front)", "Cover Art (Back)"):
                     if key in tags:
                         raw = bytes(tags[key].value)
@@ -199,8 +211,16 @@ def extract_cover_art(file_path: str | Path) -> Optional[bytes]:
                         return raw[sep + 1 :] if sep != -1 else raw
     except Exception:
         pass
+    return None
 
-    # Fallback: look for cover image next to the audio file
+
+def extract_cover_art(file_path: str | Path) -> Optional[bytes]:
+    """Extract embedded cover art bytes, falling back to folder cover images."""
+    p = Path(file_path)
+    embedded = _extract_cover_from_source(str(p))
+    if embedded:
+        return embedded
+
     try:
         parent = p.parent
         if parent.is_dir():
@@ -212,3 +232,25 @@ def extract_cover_art(file_path: str | Path) -> Optional[bytes]:
         pass
 
     return None
+
+
+def extract_cover_art_for_track(track: TrackInfo) -> Optional[bytes]:
+    """Extract cover art for either a regular file or an .nrg subsong track."""
+    if track.subsong_type == "nrg_data":
+        from src.nrg_reader import NrgSliceStream
+
+        try:
+            with NrgSliceStream(
+                track.path,
+                track_offset=track.byte_offset,
+                file_lba=track.file_lba,
+                byte_length=track.byte_length,
+                sector_size=track.sector_size,
+                sector_data_offset=track.sector_data_offset,
+            ) as stream:
+                embedded = _extract_cover_from_source(stream)
+                if embedded:
+                    return embedded
+        except Exception:
+            pass
+    return extract_cover_art(track.path)

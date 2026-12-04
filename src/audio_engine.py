@@ -12,6 +12,9 @@ import av
 import numpy as np
 import sounddevice as sd
 
+from src.models import TrackInfo
+from src.nrg_reader import AUDIO_BYTES_PER_SEC, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, NrgSliceStream
+
 
 class PlaybackState(str, Enum):
     STOPPED = "stopped"
@@ -51,6 +54,7 @@ class AudioEngine:
         self._muted = False
 
         self._current_path: Optional[str] = None
+        self._current_track: Optional[TrackInfo] = None
         self._duration = 0.0
         self._sample_rate = 44100
         self._channels = 2
@@ -114,27 +118,60 @@ class AudioEngine:
         with self._lock:
             self._muted = bool(value)
 
-    def play_file(self, path: str, start_pos: float = 0.0, duration_hint: float = 0.0) -> None:
-        """Load an audio file and start playback from start_pos seconds."""
+    def play_file(
+        self,
+        path: str,
+        start_pos: float = 0.0,
+        duration_hint: float = 0.0,
+        track: Optional[TrackInfo] = None,
+    ) -> None:
+        """Load an audio file (or .nrg subsong track) and start playback from start_pos seconds."""
         resolved = str(Path(path).resolve())
         if not Path(resolved).is_file():
             if self._on_error:
                 self._on_error(f"File not found: {path}")
             return
 
+        subsong_type = track.subsong_type if track is not None else ""
+
         # Probe stream properties quickly before starting output stream
         try:
-            with av.open(resolved) as container:
-                if not container.streams.audio:
-                    raise ValueError("No audio stream found in file.")
-                stream = container.streams.audio[0]
-                sr = int(stream.sample_rate or 44100)
-                ch = min(max(int(stream.channels or 2), 1), 2)
-                dur = duration_hint
-                if container.duration:
-                    dur = float(container.duration) / float(av.time_base)
-                elif stream.duration and stream.time_base:
-                    dur = float(stream.duration * stream.time_base)
+            if subsong_type == "nrg_audio" and track is not None:
+                sr = AUDIO_SAMPLE_RATE
+                ch = AUDIO_CHANNELS
+                dur = track.byte_length / float(AUDIO_BYTES_PER_SEC)
+            elif subsong_type == "nrg_data" and track is not None:
+                with NrgSliceStream(
+                    resolved,
+                    track_offset=track.byte_offset,
+                    file_lba=track.file_lba,
+                    byte_length=track.byte_length,
+                    sector_size=track.sector_size,
+                    sector_data_offset=track.sector_data_offset,
+                ) as slice_stream:
+                    with av.open(slice_stream) as container:
+                        if not container.streams.audio:
+                            raise ValueError("No audio stream found in NRG file.")
+                        stream = container.streams.audio[0]
+                        sr = int(stream.sample_rate or 44100)
+                        ch = min(max(int(stream.channels or 2), 1), 2)
+                        dur = duration_hint
+                        if container.duration:
+                            dur = float(container.duration) / float(av.time_base)
+                        elif stream.duration and stream.time_base:
+                            dur = float(stream.duration * stream.time_base)
+            else:
+                with av.open(resolved) as container:
+                    if not container.streams.audio:
+                        raise ValueError("No audio stream found in file.")
+                    stream = container.streams.audio[0]
+                    sr = int(stream.sample_rate or 44100)
+                    ch = min(max(int(stream.channels or 2), 1), 2)
+                    dur = duration_hint
+                    if container.duration:
+                        dur = float(container.duration) / float(av.time_base)
+                    elif stream.duration and stream.time_base:
+                        dur = float(stream.duration * stream.time_base)
         except Exception as exc:
             if self._on_error:
                 self._on_error(f"Cannot open audio file '{Path(path).name}': {exc}")
@@ -146,6 +183,7 @@ class AudioEngine:
             self._generation += 1
             gen = self._generation
             self._current_path = resolved
+            self._current_track = track
             self._duration = max(0.0, dur)
             start_pos = max(0.0, min(start_pos, self._duration)) if self._duration > 0 else max(0.0, start_pos)
             self._played_samples = int(start_pos * sr)
@@ -167,7 +205,7 @@ class AudioEngine:
         else:
             self._flush_audio_buffers()
 
-        self._start_worker(resolved, start_pos, sr, ch, gen)
+        self._start_worker(resolved, start_pos, sr, ch, gen, track)
 
     def pause(self) -> None:
         """Pause playback while keeping current position."""
@@ -196,6 +234,7 @@ class AudioEngine:
                 return
             was_paused = self._state == PlaybackState.PAUSED
             path = self._current_path
+            track = self._current_track
             sr = self._sample_rate
             ch = self._channels
             dur = self._duration
@@ -211,7 +250,7 @@ class AudioEngine:
             self._state = PlaybackState.PAUSED if was_paused else PlaybackState.PLAYING
 
         self._flush_audio_buffers()
-        self._start_worker(path, target, sr, ch, gen)
+        self._start_worker(path, target, sr, ch, gen, track)
 
     def stop(self) -> None:
         """Stop playback and release stream resources."""
@@ -263,21 +302,89 @@ class AudioEngine:
             thread.join(timeout=1.5)
         self._decoder_thread = None
 
-    def _start_worker(self, path: str, start_pos: float, sr: int, ch: int, gen: int) -> None:
+    def _start_worker(
+        self,
+        path: str,
+        start_pos: float,
+        sr: int,
+        ch: int,
+        gen: int,
+        track: Optional[TrackInfo] = None,
+    ) -> None:
         self._stop_decoder.clear()
         self._decoder_thread = threading.Thread(
             target=self._decode_loop,
-            args=(path, start_pos, sr, ch, gen),
+            args=(path, start_pos, sr, ch, gen, track),
             daemon=True,
             name=f"AudioDecoder-{gen}",
         )
         self._decoder_thread.start()
 
-    def _decode_loop(self, path: str, start_pos: float, sr: int, ch: int, gen: int) -> None:
+    def _decode_nrg_audio(self, path: str, start_pos: float, track: TrackInfo) -> None:
+        """Stream raw 44.1kHz 16-bit stereo PCM from an Audio CD .nrg track."""
+        frame_bytes = 4  # 2 channels * 2 bytes
+        skip_bytes = (int(start_pos * AUDIO_SAMPLE_RATE) * frame_bytes)
+        skip_bytes = min(skip_bytes, track.byte_length)
+        remaining = track.byte_length - skip_bytes
+        read_pos = track.byte_offset + skip_bytes
+
+        block_bytes = 4096 * frame_bytes  # 4096 stereo frames per chunk
+        with open(path, "rb") as fp:
+            fp.seek(read_pos)
+            while remaining > 0 and not self._stop_decoder.is_set():
+                to_read = min(block_bytes, remaining)
+                raw = fp.read(to_read)
+                if not raw:
+                    break
+                usable = (len(raw) // frame_bytes) * frame_bytes
+                if usable > 0:
+                    pcm = np.frombuffer(raw[:usable], dtype="<i2").reshape(-1, AUDIO_CHANNELS)
+                    chunk = np.ascontiguousarray(pcm.astype(np.float32) / 32768.0)
+                    self._put_chunk(chunk)
+                remaining -= len(raw)
+
+        while not self._stop_decoder.is_set():
+            try:
+                self._pcm_queue.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                continue
+
+    def _decode_loop(
+        self,
+        path: str,
+        start_pos: float,
+        sr: int,
+        ch: int,
+        gen: int,
+        track: Optional[TrackInfo] = None,
+    ) -> None:
+        if track is not None and track.subsong_type == "nrg_audio":
+            try:
+                self._decode_nrg_audio(path, start_pos, track)
+            except Exception as exc:
+                if not self._stop_decoder.is_set() and self._on_error:
+                    self._on_error(f"Decode error ({Path(path).name}): {exc}")
+            return
+
         layout = "stereo" if ch >= 2 else "mono"
         resampler = av.AudioResampler(format="flt", layout=layout, rate=sr)
+        slice_stream: Optional[NrgSliceStream] = None
         try:
-            with av.open(path) as container:
+            if track is not None and track.subsong_type == "nrg_data":
+                slice_stream = NrgSliceStream(
+                    path,
+                    track_offset=track.byte_offset,
+                    file_lba=track.file_lba,
+                    byte_length=track.byte_length,
+                    sector_size=track.sector_size,
+                    sector_data_offset=track.sector_data_offset,
+                )
+                av_source = slice_stream
+            else:
+                av_source = path
+
+            with av.open(av_source) as container:
                 stream = container.streams.audio[0]
                 if start_pos > 0.05 and stream.time_base is not None:
                     ts = int(start_pos / float(stream.time_base))
@@ -336,6 +443,9 @@ class AudioEngine:
         except Exception as exc:
             if not self._stop_decoder.is_set() and self._on_error:
                 self._on_error(f"Decode error ({Path(path).name}): {exc}")
+        finally:
+            if slice_stream is not None:
+                slice_stream.close()
 
     def _put_chunk(self, chunk: np.ndarray) -> None:
         while not self._stop_decoder.is_set():

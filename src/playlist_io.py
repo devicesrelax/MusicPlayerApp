@@ -15,6 +15,15 @@ from src.models import (
     PlaylistData,
     TrackInfo,
 )
+from src.nrg_reader import read_nrg_tracks
+
+
+def read_tracks_for_path(path: str | Path) -> list[TrackInfo]:
+    """Expand a supported file path into one or more TrackInfo entries (handles .nrg disc images)."""
+    p = Path(path)
+    if p.suffix.lower() == ".nrg":
+        return read_nrg_tracks(p)
+    return [read_track_info(p)]
 
 
 def is_supported_audio(path: str | Path) -> bool:
@@ -70,7 +79,7 @@ def import_m3u(source: str | Path) -> list[TrackInfo]:
         if not p.is_absolute():
             p = (base_dir / p).resolve()
         if p.is_file() and is_supported_audio(p):
-            tracks.append(read_track_info(p))
+            tracks.extend(read_tracks_for_path(p))
     return tracks
 
 
